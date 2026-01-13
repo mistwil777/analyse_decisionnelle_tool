@@ -3,3 +3,7 @@ pandas
 plotly
 numpy
 groq
+ftfy
+scipy
+lux-api
+altair

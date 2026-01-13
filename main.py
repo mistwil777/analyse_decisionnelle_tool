@@ -1,7 +1,24 @@
 import ast
+import streamlit as st
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import numpy as np
+import json
+import ftfy
+from groq import Groq
+from groq_model_checker import get_available_models_dynamic
+from lux_recommender import get_automl_recommendation, get_all_recommendations
+from data_analyzer import DataAnalyzer
+from llm_engine import get_explanation_from_lux
+
+# IMPORTANT: set_page_config() DOIT être la première commande Streamlit
+st.set_page_config(page_title="Analyse Décisionnelle Automatique", layout="wide")
+
 def get_dataframe_metadata(df):
     """
-    Génère un résumé statistique compact (JSON) à envoyer au LLM.
+    Génère un résumé statistique enrichi (JSON) à envoyer au LLM.
+    Inclut des exemples de valeurs pour aider à détecter la cohérence thématique.
     """
     metadata = {
         "columns": [],
@@ -14,6 +31,15 @@ def get_dataframe_metadata(df):
             "null_count": int(df[col].isna().sum()),
             "unique_count": int(df[col].nunique())
         }
+        
+        # Ajout d'exemples de valeurs pour aider le LLM à comprendre le contenu
+        if df[col].nunique() > 0 and df[col].nunique() <= 10:
+            # Pour les catégories, montrer toutes les valeurs uniques
+            col_data["sample_values"] = df[col].dropna().unique().tolist()[:10]
+        elif df[col].nunique() > 0:
+            # Pour les autres, montrer quelques exemples
+            col_data["sample_values"] = df[col].dropna().head(5).tolist()
+        
         if pd.api.types.is_numeric_dtype(df[col]):
             col_data["min"] = float(df[col].min())
             col_data["max"] = float(df[col].max())
@@ -26,15 +52,6 @@ def get_dataframe_metadata(df):
     return json.dumps(metadata)
 
 
-
-import streamlit as st
-import pandas as pd
-import plotly.express as px
-import plotly.graph_objects as go
-import numpy as np
-import json
-from groq import Groq
-
 # --- CONFIGURATION CLIENT (Option B) ---
 try:
     client = Groq(api_key=st.secrets["GROQ_API_KEY"])
@@ -46,37 +63,41 @@ except KeyError:
     st.stop()
 
 
+# --- VÉRIFICATION DES MODÈLES DISPONIBLES ---
+@st.cache_data(ttl=86400)  # Cache pendant 24h (les modèles ne changent pas souvent)
+def get_available_models():
+    """Wrapper avec cache pour la récupération dynamique des modèles."""
+    return get_available_models_dynamic(client)
 
-st.set_page_config(page_title="Analyse Décisionnelle Automatique", layout="wide")
+# Vérification au démarrage
+with st.spinner("Chargement des modèles Groq disponibles..."):
+    available_models = get_available_models()
+
+if not available_models:
+    st.error("❌ Aucun modèle Groq n'est disponible. Vérifiez votre clé API ou votre connexion.")
+    st.stop()
+
+# Sélecteur de modèle dans la sidebar
+with st.sidebar:
+    st.header("⚙️ Configuration IA")
+    selected_model = st.selectbox(
+        "Modèle LLM",
+        available_models,
+        index=0,
+        help="🚀 Modèles 70b : Plus intelligents mais plus lents\n⚡ Modèles 8b : Plus rapides mais moins précis"
+    )
+    st.success(f"Modèle actif : **{selected_model}**")
+    
+    with st.expander("ℹ️ Tous les modèles disponibles"):
+        for i, model in enumerate(available_models, 1):
+            st.write(f"{i}. `{model}`")
+
+
 st.title("🧠 Analyse Décisionnelle Automatique de Fichier CSV avec LLM (Groq)")
 
 
 
-# --- Fonction d'appel au LLM via Groq SDK ---
-def get_llm_recommendation(metadata_json):
-    """
-    Envoie les métadonnées à Groq via le SDK officiel.
-    """
-    system_instruction = """
-    You are a Data Analyst expert.
-    Analyze the dataset metadata and recommend the best visualization.
-    Output strictly JSON. No markdown.
-    Schema: {"analysis": "explanation", "visualization_config": {"chart_type": "bar|scatter|...", "parameters": {"x": "col", "y": "col"}}}
-    """
-    try:
-        response = client.chat.completions.create(
-            model="mixtral-8x7b-32768",
-            messages=[
-                {"role": "system", "content": system_instruction},
-                {"role": "user", "content": f"Metadata: {metadata_json}"}
-            ],
-            temperature=0.1,
-            response_format={"type": "json_object"}
-        )
-        return json.loads(response.choices[0].message.content)
-    except Exception as e:
-        st.error(f"Erreur API Groq : {e}")
-        return None
+
 
 # Chargement du fichier
 uploaded_file = st.file_uploader("Mon fichier CSV", type=["csv"])
@@ -115,11 +136,20 @@ if uploaded_file is not None:
         fig = px.line(df, x=date_col, y=value_col, title=f"Timeline de {value_col} par {date_col}")
         st.plotly_chart(fig, use_container_width=True)
 
-    # Lecture du CSV
+    # Lecture du CSV avec nettoyage des noms de colonnes
     try:
         df = pd.read_csv(uploaded_file, low_memory=False)
+        
+        # Nettoyage des noms de colonnes avec ftfy (corrige l'encodage)
+        df.columns = [ftfy.fix_text(col) for col in df.columns]
+        
+        # Suppression des espaces en début/fin
+        df.columns = df.columns.str.strip()
+        
+        st.success(f"✅ Fichier chargé : **{len(df)}** lignes, **{len(df.columns)}** colonnes")
+        
     except Exception as e:
-        st.error(f"Erreur lors de la lecture du fichier : {e}")
+        st.error(f"❌ Erreur lors de la lecture du fichier : {e}")
         st.stop()
 
     st.header("Aperçu du jeu de données")
@@ -210,70 +240,94 @@ if uploaded_file is not None:
     categorical_cols = [col for col in df.columns if (df[col].dtype == "object" or df[col].dtype.name == "category" or df[col].dtype == "bool") and col not in date_cols]
 
 
-    # --- Génération des visualisations recommandées par le LLM ---
+    # --- ARCHITECTURE HYBRIDE : AutoML (Lux) + LLM ---
 
-    st.header("Visualisation recommandée par le LLM (Mistral)")
-    st.write("Cliquez sur le bouton ci-dessous pour demander au LLM de recommander la visualisation la plus pertinente selon vos données nettoyées.")
-    if st.button("Générer la visualisation recommandée"):
-        # Préparation du résumé statistique
-        metadata_json = get_dataframe_metadata(df)
-        SYSTEM_PROMPT = (
-            "You are DataStory AI, an expert Data Analyst and Data Visualization Specialist.\n"
-            "Your goal is to analyze the statistical metadata of a dataset and recommend the single most relevant visualization to reveal insights.\n"
-            "### INPUT DATA\nYou will receive a JSON object containing statistical metadata of a dataset (column names, data types, missing values, unique count, correlations, etc.). You do NOT see the raw rows.\n"
-            "### AVAILABLE VISUALIZATION TOOLS\nYou can only recommend visualizations from this specific list. Do not invent others.\n"
-            "1. 'histogram': For numerical distribution (requires 'x').\n"
-            "2. 'boxplot': For distribution and outliers (requires 'x', optional 'y' for grouping).\n"
-            "3. 'scatter': For correlation between two numerical columns (requires 'x', 'y', optional 'color').\n"
-            "4. 'bar': For categorical comparisons (requires 'x', 'y').\n"
-            "5. 'heatmap': For correlation matrices or density (requires 'x', 'y', 'z').\n"
-            "6. 'pie': For part-to-whole comparison (requires 'names', 'values').\n"
-            "7. 'timeline': For time series analysis (requires 'date_column', 'value_column').\n"
-            "### RESPONSE FORMAT rules\n"
-            "1. You must respond with PURE JSON only.\n"
-            "2. Do not include markdown code blocks (```json ... ```).\n"
-            "3. Do not include any conversational text, preamble, or conclusion.\n"
-            "4. The JSON must follow this exact schema:\n"
-            '{\n  "analysis": "A brief explanation (1 sentence) of why you chose this graph based on the stats.",\n  "visualization_config": {\n    "chart_type": "one of the available tools",\n    "parameters": {\n      "x": "column_name_or_null",\n      "y": "column_name_or_null",\n      "color": "column_name_or_null_if_relevant",\n      "title": "A professional title for the chart"\n    }\n  }\n}\n'
-            "### LOGIC GUIDELINES\n"
-            "- If a column has >50% missing values, ignore it.\n"
-            "- If finding a trend over time, use 'timeline'.\n"
-            "- If analyzing the relationship between two numbers, use 'scatter'.\n"
-            "- If analyzing the distribution of a single number, use 'histogram'.\n"
-            "- If comparing a numerical value across categories (less than 20 categories), use 'bar'.\n"
-        )
-        user_message = f"Here is the dataset metadata: {metadata_json}. Please suggest the best visualization."
-        # Appel à Ollama avec prompt système et message utilisateur
-        with st.spinner("Analyse des métadonnées par le LLM (Groq API)..."):
-            result = get_llm_recommendation(metadata_json)
-        # Sécurisation de l'appel graphique
-        if result and "visualization_config" in result:
-            st.info(result.get("analysis", ""))
-            config = result["visualization_config"]
-            chart_type = config.get("chart_type")
-            params = config.get("parameters", {})
-            try:
-                if chart_type == "histogram":
-                    show_histogram(params.get("x"))
-                elif chart_type == "boxplot":
-                    show_boxplot(params.get("x"))
-                elif chart_type == "scatter":
-                    show_scatter(params.get("x"), params.get("y"))
-                elif chart_type == "bar":
-                    show_bar(params.get("x"))
-                elif chart_type == "heatmap":
-                    cols = [c for c in [params.get("x"), params.get("y"), params.get("z")] if c]
-                    show_heatmap(cols)
-                elif chart_type == "pie":
-                    show_pie(params.get("names"))
-                elif chart_type == "timeline":
-                    show_timeline(params.get("date_column"), params.get("value_column"))
+    st.header("🚀 Analyse Automatique avec AutoML")
+    st.write("Architecture hybride : **Lux AutoML** (fondation mathématique) + **LLM** (explication pédagogique)")
+    
+    if st.button("✨ Analyser avec AutoML", type="primary"):
+        
+        # ÉTAPE 1 : Analyse statistique pour détecter les outliers thématiques
+        with st.spinner("🔍 1/3 Détection des colonnes hors contexte..."):
+            analyzer = DataAnalyzer(df)
+            analysis_results = analyzer.analyze()
+            outlier_columns = analysis_results["thematic_coherence"]["outlier_columns"]
+            
+            if outlier_columns:
+                st.warning(f"⚠️ Colonnes exclues (hors thème) : **{', '.join(outlier_columns)}**")
+                st.info(f"📊 Thème dominant détecté : **{analysis_results['thematic_coherence']['dominant_theme']}**")
+        
+        # ÉTAPE 2 : Lux AutoML - Recommandation mathématique
+        with st.spinner("🧮 2/3 Analyse mathématique (Lux AutoML)..."):
+            lux_result = get_automl_recommendation(df, exclude_columns=outlier_columns)
+        
+        if lux_result:
+            # Debug : afficher la recommandation Lux
+            with st.expander("🔬 Voir les métadonnées AutoML (Lux)"):
+                st.json(lux_result)
+            
+            # ÉTAPE 3 : Affichage en 2 colonnes (Graphique + Insight IA)
+            col_viz, col_txt = st.columns([2, 1])
+            
+            with col_viz:
+                st.subheader(f"📊 {lux_result['intent']} Analysis")
+                st.caption(f"Score de pertinence : {lux_result['score']:.2f}/1.0")
+                
+                # Récupération du type de graphique et des paramètres
+                chart_type = lux_result['chart_type']
+                params = lux_result.get('parameters', {})
+                x_col = params.get('x')
+                y_col = params.get('y')
+                
+                # Affichage du graphique avec Plotly (cohérence visuelle)
+                try:
+                    if chart_type == "histogram" and x_col:
+                        show_histogram(x_col)
+                    elif chart_type == "boxplot" and x_col:
+                        show_boxplot(x_col)
+                    elif chart_type == "scatter" and x_col and y_col:
+                        show_scatter(x_col, y_col)
+                    elif chart_type == "bar" and x_col:
+                        show_bar(x_col)
+                    elif chart_type == "heatmap":
+                        # Pour heatmap, on utilise toutes les colonnes numériques
+                        show_heatmap(numeric_cols)
+                    elif chart_type == "pie" and x_col:
+                        show_pie(x_col)
+                    elif chart_type == "timeline" and x_col and y_col:
+                        show_timeline(x_col, y_col)
+                    else:
+                        st.warning(f"⚠️ Type de graphique '{chart_type}' non supporté ou paramètres manquants.")
+                except Exception as e:
+                    st.error(f"❌ Erreur lors de l'affichage du graphique : {e}")
+            
+            with col_txt:
+                # ÉTAPE 4 : LLM explique la trouvaille mathématique
+                with st.spinner("🧠 3/3 Génération de l'insight IA..."):
+                    insight = get_explanation_from_lux(
+                        client=client,
+                        lux_config=lux_result,
+                        model_name=selected_model
+                    )
+                
+                st.info(f"💡 **Insight IA**\n\n{insight}")
+                
+                # Affichage de la justification mathématique
+                with st.expander("📐 Justification mathématique"):
+                    st.write(lux_result.get('rationale', 'Aucune justification disponible'))
+            
+            # Afficher toutes les recommandations alternatives
+            with st.expander("🔍 Voir toutes les recommandations AutoML"):
+                all_recs = get_all_recommendations(df, exclude_columns=outlier_columns)
+                if all_recs:
+                    for i, rec in enumerate(all_recs[:5], 1):
+                        st.write(f"**#{i}** - {rec['chart_type']} ({rec['intent']}) - Score: {rec['score']:.2f}")
+                        st.caption(rec['rationale'])
                 else:
-                    st.warning(f"Type de graphique non supporté : {chart_type}")
-            except Exception as e:
-                st.error(f"Erreur lors de l'appel de la fonction graphique : {e}")
+                    st.write("Aucune recommandation alternative.")
+        
         else:
-            st.error("Impossible de générer la visualisation : réponse LLM incomplète ou mal formée.")
+            st.warning("⚠️ Lux AutoML n'a pas trouvé de corrélation ou tendance évidente. Essayez d'explorer manuellement les graphiques ci-dessous.")
 
     # Templates de visualisation (à appeler par le code LLM)
     def show_histogram(col):
