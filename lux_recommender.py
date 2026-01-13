@@ -10,8 +10,71 @@ Basé sur les recommandations de Gemini pour une architecture hybride robuste.
 
 import lux
 import pandas as pd
+import numpy as np
 from typing import Dict, List, Optional
 import streamlit as st
+
+
+def _prepare_dataframe_for_lux(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Prépare le DataFrame pour Lux en filtrant les colonnes incompatibles.
+    
+    Lux ne peut pas travailler avec :
+    - Colonnes textuelles longues/variées (descriptions, noms uniques)
+    - Colonnes avec trop de valeurs uniques (IDs)
+    - Colonnes avec types mixtes
+    
+    Args:
+        df: DataFrame à nettoyer
+    
+    Returns:
+        DataFrame nettoyé, prêt pour Lux
+    """
+    cleaned_df = df.copy()
+    columns_to_drop = []
+    
+    for col in cleaned_df.columns:
+        # Ignorer les colonnes avec trop peu de données
+        if cleaned_df[col].notna().sum() < 3:
+            columns_to_drop.append(col)
+            continue
+        
+        # Gérer les colonnes object/string
+        if cleaned_df[col].dtype == 'object':
+            unique_count = cleaned_df[col].nunique()
+            total_count = len(cleaned_df[col].dropna())
+            
+            # Si presque toutes les valeurs sont uniques (IDs, descriptions) -> Exclure
+            if unique_count / total_count > 0.95 and unique_count > 10:
+                columns_to_drop.append(col)
+                continue
+            
+            # Si les valeurs sont trop longues (descriptions) -> Exclure
+            avg_length = cleaned_df[col].dropna().astype(str).str.len().mean()
+            if avg_length > 50:
+                columns_to_drop.append(col)
+                continue
+            
+            # Sinon, c'est une catégorie valide -> la garder comme categorical
+            if unique_count <= 20:  # Limite raisonnable pour une catégorie
+                cleaned_df[col] = cleaned_df[col].astype('category')
+        
+        # Convertir les colonnes datetime en timestamp numérique pour Lux
+        elif pd.api.types.is_datetime64_any_dtype(cleaned_df[col]):
+            # Lux peut gérer les datetime, mais parfois il a des problèmes
+            # On garde la colonne telle quelle pour l'instant
+            pass
+    
+    # Supprimer les colonnes problématiques
+    if columns_to_drop:
+        cleaned_df = cleaned_df.drop(columns=columns_to_drop)
+        st.info(f"🧹 Colonnes exclues de l'analyse AutoML (incompatibles) : {', '.join(columns_to_drop)}")
+    
+    # Vérification finale
+    if len(cleaned_df.columns) == 0:
+        st.error(f"❌ Toutes les colonnes ont été exclues ({len(columns_to_drop)} colonnes). Votre dataset contient uniquement des colonnes textuelles/IDs.")
+    
+    return cleaned_df
 
 
 def get_automl_recommendation(df: pd.DataFrame, exclude_columns: Optional[List[str]] = None) -> Optional[Dict]:
@@ -31,13 +94,22 @@ def get_automl_recommendation(df: pd.DataFrame, exclude_columns: Optional[List[s
         if exclude_columns:
             working_df = working_df.drop(columns=exclude_columns, errors='ignore')
         
+        # PRÉTRAITEMENT : Filtrer pour garder uniquement les colonnes analysables par Lux
+        # Lux ne peut pas travailler avec des colonnes textuelles longues
+        working_df = _prepare_dataframe_for_lux(working_df)
+        
+        if working_df.empty or len(working_df.columns) < 2:
+            st.warning("⚠️ Pas assez de colonnes numériques/catégorielles pour l'analyse AutoML")
+            return None
+        
         # Forcer le calcul des recommandations Lux
         working_df.maintain_metadata()  # Important pour que Lux analyse le DataFrame
         
         # Lux génère automatiquement des recommandations dans df.recommendation
         recs = working_df.recommendation
         
-        if not recs:
+        if not recs or all(len(recs.get(cat, [])) == 0 for cat in ["Correlation", "Distribution", "Occurrence", "Temporal"]):
+            st.info("ℹ️ Lux AutoML n'a pas trouvé de corrélation ou tendance évidente. Essayez d'explorer manuellement les graphiques ci-dessous.")
             return None
         
         best_rec = None
@@ -106,6 +178,12 @@ def get_all_recommendations(df: pd.DataFrame, exclude_columns: Optional[List[str
         working_df = df.copy()
         if exclude_columns:
             working_df = working_df.drop(columns=exclude_columns, errors='ignore')
+        
+        # Prétraitement identique à get_automl_recommendation
+        working_df = _prepare_dataframe_for_lux(working_df)
+        
+        if working_df.empty or len(working_df.columns) < 2:
+            return []
         
         working_df.maintain_metadata()
         recs = working_df.recommendation

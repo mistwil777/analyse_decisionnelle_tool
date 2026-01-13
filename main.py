@@ -140,13 +140,19 @@ if uploaded_file is not None:
     try:
         df = pd.read_csv(uploaded_file, low_memory=False)
         
-        # Nettoyage des noms de colonnes avec ftfy (corrige l'encodage)
+        # 1️⃣ NETTOYAGE DES NOMS DE COLONNES
+        # Corrige l'encodage des noms de colonnes (é, à, ç, etc.)
         df.columns = [ftfy.fix_text(col) for col in df.columns]
-        
-        # Suppression des espaces en début/fin
         df.columns = df.columns.str.strip()
         
-        st.success(f"✅ Fichier chargé : **{len(df)}** lignes, **{len(df.columns)}** colonnes")
+        # 2️⃣ FORMATAGE DES VALEURS TEXTUELLES (correction d'encodage)
+        # Applique ftfy sur toutes les colonnes de type string/object
+        for col in df.columns:
+            if df[col].dtype == 'object':  # Colonnes textuelles
+                # Corriger l'encodage des valeurs non-null
+                df[col] = df[col].apply(lambda x: ftfy.fix_text(str(x)) if pd.notna(x) else x)
+        
+        st.success(f"✅ Fichier chargé et formaté : **{len(df)}** lignes, **{len(df.columns)}** colonnes")
         
     except Exception as e:
         st.error(f"❌ Erreur lors de la lecture du fichier : {e}")
@@ -389,7 +395,16 @@ if uploaded_file is not None:
             f"Question : {user_question}"
         )
         with st.spinner("Réponse du LLM en cours..."):
-            answer = ask_ollama(q_prompt)
-        st.success(answer)
+            try:
+                response = client.chat.completions.create(
+                    model=selected_model,
+                    messages=[{"role": "user", "content": q_prompt}],
+                    temperature=0.7,
+                    max_tokens=800
+                )
+                answer = response.choices[0].message.content
+                st.success(answer)
+            except Exception as e:
+                st.error(f"❌ Erreur lors de l'appel au LLM : {e}")
 else:
     st.info("Veuillez charger un fichier CSV pour commencer l'analyse.")

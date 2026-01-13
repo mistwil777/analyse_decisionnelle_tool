@@ -21,6 +21,16 @@ class DataAnalyzer:
         Effectue une analyse complète du dataset.
         Retourne un dictionnaire avec tous les résultats statistiques.
         """
+        # Protection contre DataFrame vide
+        if len(self.df) == 0 or len(self.df.columns) == 0:
+            return {
+                "overview": {"error": "DataFrame vide"},
+                "columns_analysis": [],
+                "correlations": {},
+                "thematic_coherence": {"outlier_columns": []},
+                "quality_score": 0.0
+            }
+        
         self.analysis_results = {
             "overview": self._analyze_overview(),
             "columns_analysis": self._analyze_columns(),
@@ -68,6 +78,10 @@ class DataAnalyzer:
     
     def _classify_cardinality(self, col: str) -> str:
         """Classifie la cardinalité d'une colonne."""
+        # Protection contre DataFrame vide
+        if len(self.df) == 0:
+            return "unknown"
+        
         unique_ratio = self.df[col].nunique() / len(self.df)
         
         if unique_ratio > 0.95:
